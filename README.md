@@ -40,3 +40,7 @@ chujitsu show
 セッションは`~/.config/chujitsu/cookies.txt`に保存されています。このファイルを持っている人は誰でもあなたと同じようにサイトを利用できるため、誰にも渡さないでください。
 
 企画場所、お問い合わせ、企画、提出物の一覧は、ツール作成時にこれらのページにデータがなかったため、まだ対応していません。
+
+## License
+
+[MIT](LICENSE-MIT) または [Apache-2.0](LICENSE-APACHE)

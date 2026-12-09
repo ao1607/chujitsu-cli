@@ -10,13 +10,17 @@ chujitsu-cliは、大阪大学の大学祭で出展団体が利用するウェ�
 
 ## 使い方
 
-Python 3.10 以降が必要です。その他のパッケージは不要です。
-
-`chujitsu.py`をダウンロードして、Pythonで実行してください。
+Rustで書かれています。インストールするには`cargo`が必要です。
 
 ```
-python chujitsu.py login
-python chujitsu.py show
+cargo install --git https://github.com/ao1607/chujitsu-cli
+```
+
+その後、`chujitsu`コマンドを使用できます。
+
+```
+chujitsu login
+chujitsu show
 ```
 
 | コマンド | 内容 |

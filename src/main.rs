@@ -1,4 +1,4 @@
-//! 大阪大学大学祭システム（portal.tyuujitu-system.net）の読み取り用 CLI。API は無いので HTML を読む。
+//! 大阪大学大学祭システム（portal.tyuujitu-system.net）の CLI。API は無いので HTML を読み、フォームを送る。
 use scraper::{ElementRef, Html, Selector};
 use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
@@ -9,7 +9,7 @@ use std::time::Duration;
 const BASE: &str = "https://portal.tyuujitu-system.net";
 const HOST: &str = "portal.tyuujitu-system.net";
 const USAGE: &str = "\
-大阪大学大学祭システム（portal.tyuujitu-system.net）の読み取り用 CLI
+大阪大学大学祭システム（portal.tyuujitu-system.net）の CLI
 
   chujitsu login                  ログインしてセッションを保存（パスワードは保存しない）
   chujitsu events                 イベント一覧
@@ -19,7 +19,13 @@ const USAGE: &str = "\
   chujitsu get EVENT ID [-o DIR]  配布資料をダウンロード
   chujitsu sokai EVENT [KEY]      総会の出席状況と案内（KEY 省略＝全部）
 
-どれも --json で JSON 出力。EVENT は events に出る識別子（例 saori27）。";
+  chujitsu forms PATH             そのページにあるフォームと入力欄を表示
+  chujitsu submit PATH [--form N] [--dry-run] 名前=値 ...
+                                  フォームを送信（指定しない欄はページの初期値のまま。--dry-run＝送らずに中身を表示）
+  chujitsu approve EVENT GROUP ID 参加リクエストを承認（ID は group に出る番号）
+  chujitsu reject EVENT GROUP ID  参加リクエストを却下
+
+どれも --json で JSON 出力。EVENT は events に出る識別子（例 saori27）。PATH は /exhibitor/... の形。";
 
 fn die(msg: impl AsRef<str>) -> ! {
     eprintln!("{}", msg.as_ref());
@@ -116,7 +122,13 @@ fn parse_group(main: ElementRef, ev: &str, gid: u64) -> Value {
     let members: Vec<String> = one(main, "section[data-members] ul").map(|ul| all(ul, "li").into_iter().map(text).collect()).unwrap_or_default();
     let requests: Vec<Value> = all(main, "table[data-join-requests] tr")
         .into_iter()
-        .filter_map(|tr| attr(tr, "time[datetime]", "datetime").map(|at| json!({"name": text1(tr, "td"), "at": at})))
+        .filter_map(|tr| {
+            // 承認フォームの action（…/approval/9/approve）からリクエストの番号を取る
+            let id = all(tr, "form[action]")
+                .into_iter()
+                .find_map(|f| f.value().attr("action")?.split_once("/approval/")?.1.split('/').next()?.parse::<u64>().ok());
+            attr(tr, "time[datetime]", "datetime").map(|at| json!({"id": id, "name": text1(tr, "td"), "at": at}))
+        })
         .collect();
     let prefix = format!("/exhibitor/{ev}/group/{gid}/project/");
     let projects: Vec<Value> = links(main, |h| h.strip_prefix(&prefix).and_then(leading_number).map(|n| n.to_string()))
@@ -200,6 +212,81 @@ fn percent_decode(s: &str) -> String {
         }
     }
     String::from_utf8_lossy(&out).into_owned()
+}
+
+// ---- フォーム -----------------------------------------------------------------
+
+/// フォームの入力欄1つ。on＝何も指定しなくてもブラウザが送る欄（チェックの無いチェックボックスやボタンは送られない）。
+struct Control {
+    name: String,
+    kind: String,
+    value: String,
+    on: bool,
+    required: bool,
+    /// Symfony の二重送信 CSRF 欄（value が Cookie 名で、送信時に乱数へ差し替える）
+    csrf: bool,
+    options: Vec<String>,
+}
+
+fn controls(form: ElementRef) -> Vec<Control> {
+    fn option_value(o: &ElementRef) -> String {
+        o.value().attr("value").map(str::to_string).unwrap_or_else(|| text(*o))
+    }
+    let mut out = Vec::new();
+    for el in all(form, "input[name], select[name], textarea[name], button[name]") {
+        let v = el.value();
+        if v.attr("disabled").is_some() {
+            continue;
+        }
+        let name = v.attr("name").unwrap_or("").to_string();
+        let kind = match v.name() {
+            "input" => v.attr("type").unwrap_or("text").to_ascii_lowercase(),
+            "button" => "submit".to_string(),
+            tag => tag.to_string(),
+        };
+        let attr_value = v.attr("value").unwrap_or("").to_string();
+        let (value, on, options) = match kind.as_str() {
+            "select" => {
+                let opts = all(el, "option");
+                let selected = opts.iter().find(|o| o.value().attr("selected").is_some());
+                // shortcut: 複数選択の select は選択済みの先頭1つだけ送る。必要になったら全部送るようにする
+                let chosen = if v.attr("multiple").is_some() { selected } else { selected.or(opts.first()) };
+                (chosen.map(option_value).unwrap_or_default(), chosen.is_some(), opts.iter().map(|o| format!("{}＝{}", option_value(o), text(*o))).collect())
+            }
+            "textarea" => (el.text().collect(), true, vec![]),
+            "checkbox" | "radio" => (v.attr("value").unwrap_or("on").to_string(), v.attr("checked").is_some(), vec![]),
+            "submit" | "button" | "image" | "reset" => (attr_value, false, vec![]),
+            _ => (attr_value, true, vec![]),
+        };
+        let marked = name == "_csrf_token" || v.attr("data-controller").is_some_and(|c| c.split_whitespace().any(|x| x == "csrf-protection"));
+        let csrf = marked && (4..=22).contains(&value.len()) && value.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
+        out.push(Control { name, kind, value, on, required: v.attr("required").is_some(), csrf, options });
+    }
+    out
+}
+
+fn is_post(form: &ElementRef) -> bool {
+    form.value().attr("method").is_some_and(|m| m.eq_ignore_ascii_case("post"))
+}
+
+/// 送信先のパス。action が無ければ今のページ。よそのホストへは送らない。
+fn action_of(form: ElementRef, page: &str) -> String {
+    let a = form.value().attr("action").unwrap_or("").trim();
+    let a = a.strip_prefix(BASE).unwrap_or(a);
+    if a.is_empty() {
+        page.to_string()
+    } else if a.starts_with('/') && !a.starts_with("//") {
+        a.to_string()
+    } else {
+        die(format!("想定していない送信先です: {a}"))
+    }
+}
+
+/// ブラウザの JS と同じ二重送信用の乱数（フォームの値＝Cookie 名の一部・24文字以上）
+fn csrf_token() -> String {
+    let mut rnd = [0u8; 16];
+    getrandom::getrandom(&mut rnd).unwrap_or_else(|e| die(format!("乱数を作れません: {e}")));
+    rnd.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 // ---- HTTP -------------------------------------------------------------------
@@ -334,10 +421,7 @@ fn cmd_login() -> (Value, String) {
     let mut mail = String::new();
     std::io::stdin().read_line(&mut mail).unwrap_or_else(|e| die(format!("入力を読めません: {e}")));
     let pw = rpassword::prompt_password("パスワード: ").unwrap_or_else(|e| die(format!("入力を読めません: {e}")));
-    // ブラウザの JS と同じ二重送信（フォームの値＝Cookie 名の一部・24文字以上）
-    let mut rnd = [0u8; 16];
-    getrandom::getrandom(&mut rnd).unwrap_or_else(|e| die(format!("乱数を作れません: {e}")));
-    let tok: String = rnd.iter().map(|b| format!("{b:02x}")).collect();
+    let tok = csrf_token();
     let mut c = Client::new();
     c.jar.insert(format!("__Host-csrf-token_{tok}"), "csrf-token".to_string());
     let form = [("_username", mail.trim()), ("_password", pw.as_str()), ("_remember_me", "on"), ("_csrf_token", tok.as_str())];
@@ -386,7 +470,10 @@ fn cmd_group(c: &mut Client, ev: &str, id: Option<u64>) -> (Value, String) {
         let mut l = vec![format!("{}（団体 {}）", s(&g["name"]), g["id"])];
         l.extend(g["info"].as_object().into_iter().flatten().map(|(k, v)| format!("  {k}: {}", s(v))));
         l.push(format!("  メンバー {}人: {}", arr(&g["members"]).len(), names(&g["members"]).join("、")));
-        l.extend(arr(&g["join_requests"]).iter().map(|r| format!("  参加リクエスト: {}（{}）", s(&r["name"]), s(&r["at"]).chars().take(16).collect::<String>().replace('T', " "))));
+        l.extend(arr(&g["join_requests"]).iter().map(|r| {
+            let id = r["id"].as_u64().map(|i| format!(" {i}")).unwrap_or_default();
+            format!("  参加リクエスト{id}: {}（{}）", s(&r["name"]), s(&r["at"]).chars().take(16).collect::<String>().replace('T', " "))
+        }));
         l.extend(g["invite_url"].as_str().map(|u| format!("  招待リンク: {u}")));
         l.extend(arr(&g["projects"]).iter().map(|p| format!("  企画 {}: {}", p["id"], s(&p["name"]))));
         l.extend(names(&g["surveys"]).iter().map(|x| format!("  提出物: {x}")));
@@ -434,6 +521,123 @@ fn cmd_sokai(c: &mut Client, ev: &str, key: Option<&str>) -> (Value, String) {
     (json!(d), if t.is_empty() { "総会はありません".to_string() } else { t })
 }
 
+fn cmd_forms(c: &mut Client, page: &str) -> (Value, String) {
+    let doc = c.page(page);
+    let d: Vec<Value> = all(main_of(&doc), "form").into_iter().enumerate().map(|(i, f)| {
+        let fields: Vec<Value> = controls(f).iter().map(|x| json!({
+            "name": x.name, "type": x.kind, "value": x.value, "sent": x.on, "required": x.required, "options": x.options,
+        })).collect();
+        json!({"form": i + 1, "method": if is_post(&f) { "post" } else { "get" }, "action": action_of(f, page), "fields": fields})
+    }).collect();
+    let t = d.iter().map(|f| {
+        let mut l = vec![format!("フォーム {}: {} {}", f["form"], s(&f["method"]).to_uppercase(), s(&f["action"]))];
+        l.extend(arr(&f["fields"]).iter().map(|x| {
+            let value: String = s(&x["value"]).chars().take(40).collect();
+            let mut line = format!("  {} [{}] = {value}", s(&x["name"]), s(&x["type"]));
+            if x["required"] == json!(true) { line += "（必須）" }
+            if x["sent"] == json!(false) { line += "（指定しなければ送らない）" }
+            if !arr(&x["options"]).is_empty() { line += &format!("\n      選択肢: {}", names(&x["options"]).join(" / ")) }
+            line
+        }));
+        l.join("\n")
+    }).collect::<Vec<_>>().join("\n\n");
+    (json!(d), if t.is_empty() { "フォームはありません".to_string() } else { t })
+}
+
+enum Pick<'a> {
+    /// POST のフォームが1つだけならそれ
+    Only,
+    /// forms に出る番号
+    Index(usize),
+    /// 送信先のパスが一致するもの
+    Action(&'a str),
+}
+
+fn cmd_submit(c: &mut Client, page: &str, pick: Pick, sets: &[(String, String)], dry: bool) -> (Value, String) {
+    let doc = c.page(page);
+    let forms = all(main_of(&doc), "form");
+    let form = match pick {
+        Pick::Index(i) => *forms.get(i.wrapping_sub(1)).unwrap_or_else(|| die(format!("フォーム {i} はありません。chujitsu forms {page} で確かめてください"))),
+        Pick::Action(a) => *forms.iter().find(|f| action_of(**f, page) == a).unwrap_or_else(|| die(format!("送信先 {a} のフォームが {page} に見つかりません"))),
+        Pick::Only => {
+            let posts: Vec<&ElementRef> = forms.iter().filter(|f| is_post(f)).collect();
+            if posts.len() != 1 {
+                die(format!("送信できるフォームが {} 個あります。chujitsu forms {page} で番号を確かめて --form N で選んでください", posts.len()));
+            }
+            *posts[0]
+        }
+    };
+    if !is_post(&form) {
+        die("GET のフォーム（絞り込みなど）は対象外です");
+    }
+    let action = action_of(form, page);
+    let ctrls = controls(form);
+    if let Some(x) = ctrls.iter().find(|x| x.kind == "file" || x.kind == "password") {
+        die(format!("{} の欄（{}）があるフォームは未対応です。ブラウザで操作してください", x.kind, x.name));
+    }
+    for (k, _) in sets {
+        if !ctrls.iter().any(|x| x.name == *k) {
+            let known: Vec<&str> = ctrls.iter().map(|x| x.name.as_str()).collect();
+            die(format!("{k} という欄はありません。ある欄: {}", known.join(", ")));
+        }
+    }
+    // 指定の無い欄はページの初期値のまま、指定した欄は置き換える
+    let mut pairs: Vec<(String, String)> = ctrls.iter().filter(|x| x.on && !sets.iter().any(|(k, _)| *k == x.name)).map(|x| (x.name.clone(), x.value.clone())).collect();
+    for (k, v) in sets {
+        // チェックボックスとラジオは「名前=」（値なし）で外す
+        let toggle = ctrls.iter().any(|x| x.name == *k && (x.kind == "checkbox" || x.kind == "radio"));
+        if !(toggle && v.is_empty()) {
+            pairs.push((k.clone(), v.clone()));
+        }
+    }
+    // 二重送信 CSRF：欄の値を乱数にし、同じ乱数を名前に含む Cookie を付ける
+    let mut cookies: Vec<(String, String)> = Vec::new();
+    for x in ctrls.iter().filter(|x| x.csrf) {
+        let tok = csrf_token();
+        pairs.iter_mut().filter(|p| p.0 == x.name).for_each(|p| p.1 = tok.clone());
+        cookies.push((format!("__Host-{}_{tok}", x.value), x.value.clone()));
+    }
+    let sent: Map<String, Value> = pairs.iter().map(|(k, v)| (k.clone(), json!(v))).collect();
+    let listing = pairs.iter().map(|(k, v)| format!("  {k} = {}", v.chars().take(60).collect::<String>())).collect::<Vec<_>>().join("\n");
+    if dry {
+        return (json!({"dry_run": true, "action": action, "fields": sent}), format!("送信していません（--dry-run）。送信先: {action}\n{listing}"));
+    }
+    for (k, v) in &cookies {
+        c.jar.insert(k.clone(), v.clone());
+    }
+    let body: Vec<(&str, &str)> = pairs.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+    let (last, res) = c.request(&action, Some(&body));
+    for (k, _) in &cookies {
+        c.jar.remove(k);
+    }
+    if last.split('?').next() == Some("/login") {
+        die("ログインが切れています。chujitsu login を実行してください（送信は届いていません）");
+    }
+    c.save();
+    let status = res.status().as_u16();
+    let html = res.into_body().read_to_string().unwrap_or_default();
+    let page_after = Html::parse_document(&html);
+    // shortcut: 成功・失敗の表示の形を実物で見ていないので、通知らしい要素の文字を全部出す。見えたら絞る
+    let mut messages: Vec<String> = Vec::new();
+    for t in all(page_after.root_element(), "#flashes > *, [role=alert], .text-error").into_iter().map(text) {
+        if !t.is_empty() && !messages.contains(&t) {
+            messages.push(t);
+        }
+    }
+    // 成功すると別のページへ転送されるのが普通。同じページが返るのは入力エラーのことが多い
+    let redirected = last != action;
+    let ok = status < 400 && redirected;
+    let head = if status >= 400 {
+        format!("送信に失敗しました（HTTP {status}）")
+    } else if redirected {
+        format!("送信しました（転送先 {last}）")
+    } else {
+        "送信しましたが、同じページが返りました。入力エラーの可能性があります".to_string()
+    };
+    let t = std::iter::once(head).chain(messages.iter().map(|m| format!("  {m}"))).collect::<Vec<_>>().join("\n");
+    (json!({"ok": ok, "status": status, "action": action, "location": last, "messages": messages, "fields": sent}), t)
+}
+
 /// URL に入れる値（EVENT・KEY）
 fn ident(v: &str) -> &str {
     if v.is_empty() || !v.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-') {
@@ -446,18 +650,37 @@ fn number(v: &str) -> u64 {
     v.parse().unwrap_or_else(|_| die(format!("ID は数字で指定してください: {v}")))
 }
 
+/// ページのパス（/exhibitor/...）。URL で渡されたらこのサイトのものだけ受ける。
+fn page_path(v: &str) -> &str {
+    let p = v.strip_prefix(BASE).unwrap_or(v);
+    if !p.starts_with('/') || p.starts_with("//") || p.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        die(format!("ページは /exhibitor/... の形で指定してください: {v}"));
+    }
+    p
+}
+
+fn take_flag(args: &mut Vec<String>, name: &str) -> bool {
+    let found = args.iter().any(|a| a == name);
+    args.retain(|a| a != name);
+    found
+}
+
+fn take_opt(args: &mut Vec<String>, names: &[&str]) -> Option<String> {
+    let i = args.iter().position(|a| names.contains(&a.as_str()))?;
+    if i + 1 >= args.len() {
+        die(format!("{} には値を指定してください", args[i]));
+    }
+    let v = args.remove(i + 1);
+    args.remove(i);
+    Some(v)
+}
+
 fn main() {
     let mut args: Vec<String> = std::env::args().skip(1).collect();
-    let json_out = args.iter().any(|a| a == "--json");
-    args.retain(|a| a != "--json");
-    let mut out = ".".to_string();
-    if let Some(i) = args.iter().position(|a| a == "-o" || a == "--out") {
-        if i + 1 >= args.len() {
-            die("-o には保存先のフォルダを指定してください");
-        }
-        out = args.remove(i + 1);
-        args.remove(i);
-    }
+    let json_out = take_flag(&mut args, "--json");
+    let dry = take_flag(&mut args, "--dry-run");
+    let out = take_opt(&mut args, &["-o", "--out"]).unwrap_or_else(|| ".".to_string());
+    let form = take_opt(&mut args, &["--form"]).map(|n| number(&n) as usize);
     if args.is_empty() || args.iter().any(|a| a == "-h" || a == "--help") {
         println!("{USAGE}");
         return;
@@ -478,12 +701,27 @@ fn main() {
         ["get", ev, id] => cmd_get(&mut c, ident(ev), number(id), &out),
         ["sokai", ev] => cmd_sokai(&mut c, ident(ev), None),
         ["sokai", ev, key] => cmd_sokai(&mut c, ident(ev), Some(ident(key))),
+        ["forms", page] => cmd_forms(&mut c, page_path(page)),
+        ["submit", page, sets @ ..] => {
+            let sets: Vec<(String, String)> = sets
+                .iter()
+                .map(|kv| kv.split_once('=').map(|(k, v)| (k.to_string(), v.to_string())).unwrap_or_else(|| die(format!("欄は 名前=値 の形で指定してください: {kv}"))))
+                .collect();
+            cmd_submit(&mut c, page_path(page), form.map(Pick::Index).unwrap_or(Pick::Only), &sets, dry)
+        }
+        [verb @ ("approve" | "reject"), ev, group, id] => {
+            let page = format!("/exhibitor/{}/group/{}", ident(ev), number(group));
+            cmd_submit(&mut c, &page, Pick::Action(&format!("{page}/approval/{}/{verb}", number(id))), &[], dry)
+        }
         _ => die(format!("使い方が違います。\n\n{USAGE}")),
     };
     if json_out {
         println!("{}", serde_json::to_string_pretty(&data).unwrap());
     } else {
         println!("{text}");
+    }
+    if data.get("ok") == Some(&json!(false)) {
+        std::process::exit(1);
     }
 }
 
@@ -535,7 +773,7 @@ mod tests {
             <section data-group-surveys><p>現在提出できるものはありません。</p></section>"#);
         assert_eq!(parse_group(main_of(&d), "icho27", 2), json!({
             "id": 2, "name": "テスト同好会", "info": {"団体名": "テスト同好会", "公認／非公認": "非公認"},
-            "members": ["山田 太郎", "鈴木 花子"], "join_requests": [{"name": "佐藤 次郎", "at": "2026-12-03T11:33:31+09:00"}],
+            "members": ["山田 太郎", "鈴木 花子"], "join_requests": [{"id": 9, "name": "佐藤 次郎", "at": "2026-12-03T11:33:31+09:00"}],
             "invite_url": "https://example.test/join/abc", "projects": [], "surveys": [], "notices": ["電話番号の登録が必要です。"]}));
     }
 

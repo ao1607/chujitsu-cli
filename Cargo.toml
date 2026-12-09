@@ -1,8 +1,8 @@
 [package]
 name = "chujitsu-cli"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
-description = "Unofficial read-only CLI for the Osaka University festival system"
+description = "Unofficial CLI for the Osaka University festival system"
 repository = "https://github.com/ao1607/chujitsu-cli"
 license = "MIT OR Apache-2.0"
 readme = "README.md"

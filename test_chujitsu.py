@@ -1,5 +1,5 @@
-"""python test_daisai.py で走る。HTML は実サイトの構造をなぞった作り物（人名は架空）。"""
-from daisai import Dom, parse_events, parse_group, parse_handouts, parse_show, parse_sokai
+"""python test_chujitsu.py で走る。HTML は実サイトの構造をなぞった作り物（人名は架空）。"""
+from chujitsu import Dom, parse_events, parse_group, parse_handouts, parse_show, parse_sokai
 
 SVG = '<svg viewBox="0 0 24 24"><path d="M5 12h14"></path></svg>'
 
@@ -69,7 +69,7 @@ assert sokai == {"key": "first", "name": "第一回総会", "status": "未出席
                  "videos": ["https://portal.tyuujitu-system.net/exhibitor/saori27/sokai/first/watch/1"]}, sokai
 
 from email.message import Message
-from daisai import filename_of
+from chujitsu import filename_of
 
 m = Message()
 m["Content-Disposition"] = "attachment; filename=\"__.xlsx\"; filename*=utf-8''%E5%90%8D%E7%B0%BF.xlsx"

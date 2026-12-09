@@ -1,12 +1,12 @@
 """大阪大学大学祭システム（portal.tyuujitu-system.net）の読み取り用 CLI。API は無いので HTML を読む。
 
-  daisai login                  ログインしてセッションを保存（パスワードは保存しない）
-  daisai events                 イベント一覧
-  daisai show [EVENT]           所属団体・総会の出席・配布資料の件数（EVENT 省略＝全イベント）
-  daisai group EVENT [ID]       団体の情報・メンバー・参加リクエスト・企画・提出物（ID 省略＝所属団体すべて）
-  daisai handouts EVENT         配布資料の一覧
-  daisai get EVENT ID [-o DIR]  配布資料をダウンロード
-  daisai sokai EVENT [KEY]      総会の出席状況と案内（KEY 省略＝全部）
+  chujitsu login                  ログインしてセッションを保存（パスワードは保存しない）
+  chujitsu events                 イベント一覧
+  chujitsu show [EVENT]           所属団体・総会の出席・配布資料の件数（EVENT 省略＝全イベント）
+  chujitsu group EVENT [ID]       団体の情報・メンバー・参加リクエスト・企画・提出物（ID 省略＝所属団体すべて）
+  chujitsu handouts EVENT         配布資料の一覧
+  chujitsu get EVENT ID [-o DIR]  配布資料をダウンロード
+  chujitsu sokai EVENT [KEY]      総会の出席状況と案内（KEY 省略＝全部）
   どれも --json で JSON 出力。EVENT は events に出る識別子（例 saori27）。
 """
 import argparse, getpass, json, re, secrets, sys, urllib.error, urllib.parse, urllib.request
@@ -15,7 +15,7 @@ from http.cookiejar import MozillaCookieJar
 from pathlib import Path
 
 BASE = "https://portal.tyuujitu-system.net"
-COOKIES = Path.home() / ".config" / "daisai" / "cookies.txt"
+COOKIES = Path.home() / ".config" / "chujitsu" / "cookies.txt"
 VOID = {"area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "source", "track", "wbr"}
 HIDDEN = {"svg", "script", "style"}
 
@@ -77,7 +77,7 @@ class Dom(HTMLParser):
 
 jar = MozillaCookieJar(COOKIES)
 opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(jar))
-opener.addheaders = [("User-Agent", "Mozilla/5.0 (daisai-cli)")]
+opener.addheaders = [("User-Agent", "Mozilla/5.0 (chujitsu-cli)")]
 
 
 def fetch(path, data=None, cookie=None):
@@ -98,7 +98,7 @@ def fetch(path, data=None, cookie=None):
 def authed(path):
     res = fetch(path)
     if urllib.parse.urlsplit(res.url).path == "/login":
-        sys.exit("ログインが切れています。daisai login を実行してください")
+        sys.exit("ログインが切れています。chujitsu login を実行してください")
     jar.save(ignore_discard=True)  # 更新されたセッション Cookie に追従
     return res
 
@@ -263,7 +263,7 @@ def cmd_sokai(a):
 def main(argv=None):
     for s in (sys.stdout, sys.stderr):
         s.reconfigure(encoding="utf-8")  # パイプ先でも cp932 にしない
-    p = argparse.ArgumentParser(prog="daisai", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p = argparse.ArgumentParser(prog="chujitsu", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     common = argparse.ArgumentParser(add_help=False)
     common.add_argument("--json", action="store_true", help="JSON で出力")
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -281,7 +281,7 @@ def main(argv=None):
             sys.exit(f"識別子は events / show に出るものを指定してください（例 saori27）: {v}")
     if a.cmd != "login":
         if not COOKIES.exists():
-            sys.exit("先に daisai login を実行してください")
+            sys.exit("先に chujitsu login を実行してください")
         jar.load(ignore_discard=True)
     data, text = globals()["cmd_" + a.cmd](a)
     print(json.dumps(data, ensure_ascii=False, indent=2) if a.json else text)
